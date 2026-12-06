@@ -1,0 +1,278 @@
+---
+title: "NYPD Shooting Incidents - Data Mining Additions (DTSA 5506)"
+output: html_document
+---
+
+<!--
+How to use:
+  Paste these chunks at the end of "NYPD Shooting Incident1.Rmd"
+  (after the chunk that creates train_data / test_data), then knit.
+  They reuse: nypd_data (one row per INCIDENT_KEY), TimeOfDay, train_data, test_data.
+  Every number you need for the slides' [TODO] markers is printed in the last chunk.
+
+Packages (install once):
+  install.packages(c("dplyr", "ggplot2", "lubridate", "caret", "pROC", "cluster", "rpart"))
+-->
+
+```{r setup-additions, message=FALSE, warning=FALSE}
+library(dplyr)
+library(ggplot2)
+library(lubridate)
+library(caret)
+library(pROC)
+library(cluster)
+
+# Path of the raw CSV used at the top of the original report
+raw_path <- "NYPD_Shooting_Incident_Data__Historic_.csv"  # CSV in this repository; change if stored elsewhere
+
+# Murder flag as TRUE/FALSE regardless of how read.csv parsed it ("true", TRUE, ...)
+as_flag <- function(x) toupper(as.character(x)) %in% c("TRUE", "T", "YES", "Y", "1")
+```
+
+## 1. Data quality numbers (slides 4 and 5)
+
+```{r data-quality}
+raw_data <- read.csv(raw_path)
+
+n_raw_rows       <- nrow(raw_data)
+n_raw_incidents  <- n_distinct(raw_data$INCIDENT_KEY)
+n_clean          <- nrow(nypd_data)
+perp_unknown     <- mean(is.na(raw_data$PERP_AGE_GROUP) |
+                         raw_data$PERP_AGE_GROUP %in% c("", "UNKNOWN", "(null)"))
+n_age_code_error <- sum(raw_data$VIC_AGE_GROUP == "1022", na.rm = TRUE)
+
+data_quality <- tibble(
+  item  = c("Raw rows (one per victim)", "Unique incidents (INCIDENT_KEY)",
+            "Rows after cleaning", "Share of rows with unknown perpetrator",
+            "Rows with invalid age code 1022"),
+  value = c(n_raw_rows, n_raw_incidents, n_clean,
+            sprintf("%.1f%%", 100 * perp_unknown), n_age_code_error)
+)
+data_quality
+```
+
+## 2. Hour of day x day of week (slide 7)
+
+```{r hour-weekday-heatmap, fig.width=8, fig.height=4}
+nypd_data <- nypd_data %>%
+  mutate(hour = as.integer(substr(OCCUR_TIME, 1, 2)),
+         weekday = wday(OCCUR_DATE, label = TRUE, abbr = TRUE,
+                        week_start = 1, locale = "C"))  # English day names
+
+heat <- nypd_data %>% count(weekday, hour)
+
+ggplot(heat, aes(x = hour, y = weekday, fill = n)) +
+  geom_tile(colour = "white") +
+  scale_fill_gradient(low = "#FFF5EB", high = "#B30000", name = "Incidents") +
+  scale_x_continuous(breaks = seq(0, 23, 3)) +
+  scale_y_discrete(limits = rev) +
+  theme_minimal() +
+  labs(title = "Shooting Incidents by Hour of Day and Day of Week",
+       x = "Hour of day", y = NULL)
+
+night_share <- mean(nypd_data$hour >= 20 | nypd_data$hour < 4)
+top_cells <- heat %>% arrange(desc(n)) %>% head(5)
+top_cells
+```
+
+## 3. Hotspot discovery with k-means (slide 9)
+
+```{r hotspot-kmeans, fig.width=6, fig.height=6}
+# Convert degrees to approximate kilometres so both axes use the same scale
+geo <- nypd_data %>%
+  filter(!is.na(Latitude), !is.na(Longitude)) %>%
+  mutate(x_km = Longitude * 111.32 * cos(40.7 * pi / 180),
+         y_km = Latitude * 110.57)
+coords <- as.matrix(geo[, c("x_km", "y_km")])
+
+# Elbow method: total within-cluster sum of squares for k = 2..12
+set.seed(123)
+ks <- 2:12
+wss <- sapply(ks, function(k) kmeans(coords, centers = k, nstart = 10, iter.max = 50)$tot.withinss)
+plot(ks, wss, type = "b", xlab = "Number of clusters k", ylab = "Total within-cluster SS",
+     main = "Elbow method")
+
+# Silhouette score on a random sample (full distance matrix would be too large)
+set.seed(123)
+idx <- sample(nrow(coords), min(4000, nrow(coords)))
+d_sample <- dist(coords[idx, ])
+sil <- sapply(ks, function(k) {
+  cl <- kmeans(coords, centers = k, nstart = 10, iter.max = 50)$cluster
+  mean(silhouette(cl[idx], d_sample)[, "sil_width"])
+})
+plot(ks, sil, type = "b", xlab = "Number of clusters k", ylab = "Mean silhouette width",
+     main = "Silhouette score")
+
+# Pick k from the two plots (change this value if another k looks better)
+k_best <- ks[which.max(sil)]
+set.seed(123)
+km <- kmeans(coords, centers = k_best, nstart = 25, iter.max = 100)
+geo$cluster <- factor(km$cluster)
+
+ggplot(geo, aes(x = Longitude, y = Latitude, colour = cluster)) +
+  geom_point(alpha = 0.3, size = 0.6) +
+  coord_fixed(1.3) +
+  theme_minimal() +
+  guides(colour = guide_legend(override.aes = list(alpha = 1, size = 3))) +
+  labs(title = paste0("Shooting Hotspots (k-means, k = ", k_best, ")"),
+       x = "Longitude", y = "Latitude", colour = "Cluster")
+
+# Size of each cluster and its main borough
+cluster_summary <- geo %>%
+  group_by(cluster) %>%
+  summarise(incidents = n(),
+            share = incidents / nrow(geo),
+            main_borough = names(which.max(table(BORO))),
+            .groups = "drop") %>%
+  arrange(desc(incidents))
+cluster_summary
+```
+
+## 4. Incidents per 100,000 residents (slide 9)
+
+```{r per-capita}
+# 2020 Census population by borough
+population <- tibble(
+  BORO = c("BROOKLYN", "QUEENS", "MANHATTAN", "BRONX", "STATEN ISLAND"),
+  population = c(2736074, 2405464, 1694251, 1472654, 495747)
+)
+n_years <- n_distinct(year(nypd_data$OCCUR_DATE))
+
+per_capita <- nypd_data %>%
+  mutate(BORO = as.character(BORO)) %>%
+  count(BORO, name = "incidents") %>%
+  inner_join(population, by = "BORO") %>%
+  mutate(per_100k_total = incidents / population * 1e5,
+         per_100k_per_year = per_100k_total / n_years) %>%
+  arrange(desc(per_100k_per_year))
+per_capita
+```
+
+## 5. Logistic regression: training and evaluation (slides 12 and 13)
+
+PRECINCT is nested inside BORO (each precinct belongs to one borough), so using both
+makes the borough coefficients redundant. The base model therefore uses BORO and
+TimeOfDay; an extended model adds the victim's age group and sex.
+
+```{r logistic-model}
+model_df <- nypd_data %>%
+  # Drop invalid / very rare codes so that train and test share the same factor levels
+  filter(!is.na(TimeOfDay), !VIC_AGE_GROUP %in% c("1022", "UNKNOWN"), VIC_SEX != "U") %>%
+  mutate(murder = factor(ifelse(as_flag(STATISTICAL_MURDER_FLAG), "Yes", "No"),
+                         levels = c("No", "Yes")),
+         BORO = droplevels(factor(BORO)),
+         TimeOfDay = relevel(factor(TimeOfDay), ref = "Afternoon"),
+         VIC_AGE_GROUP = relevel(droplevels(factor(VIC_AGE_GROUP)), ref = "18-24"),
+         VIC_SEX = droplevels(factor(VIC_SEX))) %>%
+  select(murder, BORO, TimeOfDay, VIC_AGE_GROUP, VIC_SEX)
+
+# Same split design as the original report: 80 / 20, stratified, seed 123
+set.seed(123)
+train_idx <- createDataPartition(model_df$murder, p = 0.8, list = FALSE)
+train_m <- model_df[train_idx, ]
+test_m  <- model_df[-train_idx, ]
+
+m_base <- glm(murder ~ BORO + TimeOfDay, data = train_m, family = binomial)
+m_ext  <- glm(murder ~ BORO + TimeOfDay + VIC_AGE_GROUP + VIC_SEX,
+              data = train_m, family = binomial)
+summary(m_ext)
+
+# Odds ratios with 95% Wald confidence intervals
+or_table <- data.frame(
+  term = names(coef(m_ext)),
+  odds_ratio = exp(coef(m_ext)),
+  ci_low = exp(confint.default(m_ext)[, 1]),
+  ci_high = exp(confint.default(m_ext)[, 2]),
+  p_value = summary(m_ext)$coefficients[, 4],
+  row.names = NULL
+) %>%
+  filter(term != "(Intercept)") %>%
+  arrange(p_value)
+or_table
+```
+
+```{r model-evaluation, fig.width=5, fig.height=5}
+evaluate <- function(model, test, threshold) {
+  prob <- predict(model, newdata = test, type = "response")
+  pred <- factor(ifelse(prob >= threshold, "Yes", "No"), levels = c("No", "Yes"))
+  cm <- confusionMatrix(pred, test$murder, positive = "Yes")
+  roc_obj <- roc(test$murder, prob, levels = c("No", "Yes"), direction = "<", quiet = TRUE)
+  list(prob = prob, cm = cm, roc = roc_obj, auc = as.numeric(auc(roc_obj)))
+}
+
+baseline_acc <- mean(test_m$murder == "No")       # always predict "not murder"
+prevalence   <- mean(train_m$murder == "Yes")     # threshold that reflects the imbalance
+
+eval_base <- evaluate(m_base, test_m, prevalence)
+eval_ext  <- evaluate(m_ext,  test_m, prevalence)
+eval_ext_05 <- evaluate(m_ext, test_m, 0.5)        # shows why 0.5 is a poor threshold here
+
+eval_ext$cm
+
+plot(eval_ext$roc, main = sprintf("ROC curve (test set), AUC = %.3f", eval_ext$auc))
+lines(eval_base$roc, col = "grey50", lty = 2)
+legend("bottomright", c("Extended model", "Base model"), lty = c(1, 2),
+       col = c("black", "grey50"), bty = "n")
+
+model_comparison <- tibble(
+  model = c("Baseline: always 'No'", "Base: BORO + TimeOfDay",
+            "Extended: + victim age, sex", "Extended, threshold 0.5"),
+  auc = c(0.5, eval_base$auc, eval_ext$auc, eval_ext$auc),
+  accuracy = c(baseline_acc,
+               eval_base$cm$overall["Accuracy"],
+               eval_ext$cm$overall["Accuracy"],
+               eval_ext_05$cm$overall["Accuracy"]),
+  recall_murder = c(0,
+                    eval_base$cm$byClass["Sensitivity"],
+                    eval_ext$cm$byClass["Sensitivity"],
+                    eval_ext_05$cm$byClass["Sensitivity"]),
+  precision_murder = c(NA,
+                       eval_base$cm$byClass["Pos Pred Value"],
+                       eval_ext$cm$byClass["Pos Pred Value"],
+                       eval_ext_05$cm$byClass["Pos Pred Value"])
+)
+model_comparison
+```
+
+## 6. (Optional) Decision tree for comparison (slide 16 / future work)
+
+```{r decision-tree, eval=FALSE}
+library(rpart)
+tree <- rpart(murder ~ BORO + TimeOfDay + VIC_AGE_GROUP + VIC_SEX, data = train_m,
+              method = "class", parms = list(prior = c(0.5, 0.5)), cp = 0.002)
+tree_prob <- predict(tree, newdata = test_m, type = "prob")[, "Yes"]
+auc(roc(test_m$murder, tree_prob, levels = c("No", "Yes"), direction = "<", quiet = TRUE))
+```
+
+## 7. Numbers for the slides' [TODO] markers
+
+```{r todo-summary}
+top_or <- head(or_table[or_table$p_value < 0.05, ], 3)
+
+cat("--- Slides 4/5: data ---\n")
+cat(sprintf("Raw rows: %d | unique incidents: %d | rows after cleaning: %d\n",
+            n_raw_rows, n_raw_incidents, n_clean))
+cat(sprintf("Rows removed: %d | unknown perpetrator: %.1f%% | age code 1022: %d\n",
+            n_raw_rows - n_clean, 100 * perp_unknown, n_age_code_error))
+
+cat("\n--- Slide 7: hour x weekday ---\n")
+cat(sprintf("Share of incidents between 8 pm and 4 am: %.1f%%\n", 100 * night_share))
+print(top_cells)
+
+cat("\n--- Slide 9: hotspots and per-capita ---\n")
+cat(sprintf("k = %d clusters; top 3 clusters hold %.1f%% of incidents\n",
+            k_best, 100 * sum(head(cluster_summary$share, 3))))
+print(cluster_summary)
+print(per_capita)
+
+cat("\n--- Slide 13: model results ---\n")
+print(top_or)
+cat(sprintf("AUC (extended) = %.3f | AUC (base) = %.3f\n", eval_ext$auc, eval_base$auc))
+cat(sprintf("Accuracy = %.1f%% (baseline %.1f%%) at threshold %.3f\n",
+            100 * eval_ext$cm$overall["Accuracy"], 100 * baseline_acc, prevalence))
+cat(sprintf("Murder recall = %.1f%% | precision = %.1f%%\n",
+            100 * eval_ext$cm$byClass["Sensitivity"],
+            100 * eval_ext$cm$byClass["Pos Pred Value"]))
+cat(sprintf("At threshold 0.5: murder recall = %.1f%%\n",
+            100 * eval_ext_05$cm$byClass["Sensitivity"]))
+```
